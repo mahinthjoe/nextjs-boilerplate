@@ -14,7 +14,8 @@ export const quotes: Quote[] = [
   {
     text:"One advantage of talking to yourself is that you know at least somebody is listening.",
     Author: "Franklin P Jones",
-    source: "A Thought for today, Times of India, Saturday, December 5, 2026" 
+    source: "A Thought for today, Times of India, Saturday, December 5, 2026",
+  },
 ];
 
 export function getDailyQuote(): Quote {

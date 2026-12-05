@@ -11,7 +11,10 @@ export const quotes: Quote[] = [
     author: "Fernando Pessoa",
     source: "Portugese poet:Quote of the Day: 13 June",
   },
-  
+  {
+    text:"One advantage of talking to yourself is that you know at least somebody is listening.",
+    Author: "Franklin P Jones",
+    source: "A Thought for today, Times of India, Saturday, December 5, 2026" 
 ];
 
 export function getDailyQuote(): Quote {

@@ -35,5 +35,8 @@ jobs:
           npx --no-install next typegen
           npx --no-install tsc --noEmit
 
+      - name: Test chat safeguards
+        run: node --experimental-strip-types --test tests/chat.test.mjs
+
       - name: Build for production
         run: npm run build

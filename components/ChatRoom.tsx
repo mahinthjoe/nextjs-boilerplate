@@ -4,15 +4,13 @@ import { useEffect, useRef, useState } from "react";
 import type { RealtimeChannel } from "@supabase/supabase-js";
 import { supabase } from "@/lib/supabase/client";
 
+import {
+  appendMessage, isGuest, MAX_MESSAGE_LENGTH, parseMessage,
+  type ChatMessage, type DisplayMessage,
+} from "@/lib/chat";
+
 const ROOM_NAME = "chat-room:lobby";
 const USERNAME_STORAGE_KEY = "chat-room:username";
-
-type ChatMessage = {
-  id: string;
-  username: string;
-  body: string;
-  sentAt: string;
-};
 
 function randomUsername() {
   return `Guest${Math.floor(1000 + Math.random() * 9000)}`;
@@ -28,7 +26,10 @@ function formatTime(iso: string) {
 export default function ChatRoom() {
   const [username, setUsername] = useState("");
   const [draft, setDraft] = useState("");
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [messages, setMessages] = useState<DisplayMessage[]>([]);
+  const [sending, setSending] = useState(false);
+  const [notice, setNotice] = useState("");
+  const nextSend = useRef(0);
   const [onlineCount, setOnlineCount] = useState(1);
   const [status, setStatus] = useState<"connecting" | "connected" | "error">(
     "connecting"
@@ -40,9 +41,15 @@ export default function ChatRoom() {
 
   // Pick (or restore) a display name once on mount.
   useEffect(() => {
-    const stored = window.localStorage.getItem(USERNAME_STORAGE_KEY);
-    const name = stored || randomUsername();
-    window.localStorage.setItem(USERNAME_STORAGE_KEY, name);
+    if (!supabase) return;
+    let name = randomUsername();
+    try {
+      const stored = window.localStorage.getItem(USERNAME_STORAGE_KEY);
+      if (isGuest(stored)) name = stored;
+      else window.localStorage.setItem(USERNAME_STORAGE_KEY, name);
+    } catch {
+      // Storage may be disabled. Keep the guest name in memory.
+    }
     // localStorage isn't available during SSR, so this has to run post-mount —
     // rendering it straight from state would mismatch the server-rendered HTML.
     // eslint-disable-next-line react-hooks/set-state-in-effect
@@ -52,11 +59,13 @@ export default function ChatRoom() {
 
   // Open the realtime channel once we have a username.
   useEffect(() => {
-    if (!username) return;
+    const client = supabase;
+    if (!username || !client) return;
+    let active = true;
 
-    const channel = supabase.channel(ROOM_NAME, {
+    const channel = client.channel(ROOM_NAME, {
       config: {
-        broadcast: { self: true },
+        broadcast: { self: false, ack: true },
         presence: { key: presenceKeyRef.current },
       },
     });
@@ -64,22 +73,26 @@ export default function ChatRoom() {
 
     channel
       .on("broadcast", { event: "message" }, ({ payload }) => {
-        setMessages((prev) => [...prev, payload as ChatMessage]);
+        const message = parseMessage(payload);
+        if (active && message) setMessages((prev) => appendMessage(prev, message));
       })
       .on("presence", { event: "sync" }, () => {
-        setOnlineCount(Object.keys(channel.presenceState()).length);
+        if (active) setOnlineCount(Object.keys(channel.presenceState()).length);
       })
-      .subscribe(async (subscribeStatus) => {
-        if (subscribeStatus === "SUBSCRIBED") {
-          await channel.track({ username });
+      .subscribe((state) => {
+        if (!active) return;
+        if (state === "SUBSCRIBED") {
           setStatus("connected");
-        } else if (subscribeStatus === "CHANNEL_ERROR" || subscribeStatus === "TIMED_OUT") {
+          // Presence is optional. A failed count must not block messaging.
+          void channel.track({ username }).catch(() => {});
+        } else {
           setStatus("error");
         }
       });
 
     return () => {
-      supabase.removeChannel(channel);
+      active = false;
+      void client.removeChannel(channel);
       channelRef.current = null;
     };
   }, [username]);
@@ -89,23 +102,40 @@ export default function ChatRoom() {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
-  function sendMessage(event: React.FormEvent) {
+  async function sendMessage(event: React.FormEvent) {
     event.preventDefault();
     const body = draft.trim();
     const channel = channelRef.current;
-    if (!body || !channel) return;
+    if (!body || body.length > MAX_MESSAGE_LENGTH || !channel || sending || status !== "connected") return;
+    // Local pacing prevents accidental repeats. Public clients can bypass it.
+    const now = performance.now();
+    if (now < nextSend.current) {
+      setNotice("Please wait a second before sending again.");
+      return;
+    }
+    nextSend.current = now + 1000;
+    setNotice("");
+    setSending(true);
+    const message: ChatMessage = {
+      id: crypto.randomUUID(),
+      username,
+      body,
+      sentAt: new Date().toISOString(),
+    };
+    try {
+      const result = await channel.send({ type: "broadcast", event: "message", payload: message });
+      if (result !== "ok") throw new Error("Unconfirmed broadcast");
+      setMessages((prev) => appendMessage(prev, message, true));
+      setDraft("");
+    } catch {
+      setNotice("Delivery unconfirmed. Your draft is still here.");
+    } finally {
+      setSending(false);
+    }
+  }
 
-    channel.send({
-      type: "broadcast",
-      event: "message",
-      payload: {
-        id: crypto.randomUUID(),
-        username,
-        body,
-        sentAt: new Date().toISOString(),
-      } satisfies ChatMessage,
-    });
-    setDraft("");
+  if (!supabase) {
+    return <p role="status">Chat is temporarily unavailable. Please try again later.</p>;
   }
 
   return (
@@ -114,7 +144,7 @@ export default function ChatRoom() {
         <div>
           <h1 className="text-sm font-semibold">Lobby</h1>
           <p className="text-xs text-foreground/50">
-            You are <span className="text-foreground/80">{username || "…"}</span>
+            Public room · Unverified guest names · You are <span className="text-foreground/80">{username || "…"}</span>
           </p>
         </div>
         <div className="flex items-center gap-2 text-xs text-foreground/50">
@@ -142,7 +172,7 @@ export default function ChatRoom() {
           </p>
         )}
         {messages.map((message) => {
-          const isOwn = message.username === username;
+          const isOwn = message.own;
           return (
             <div
               key={message.id}
@@ -171,6 +201,7 @@ export default function ChatRoom() {
         <div ref={messagesEndRef} />
       </div>
 
+      {notice && <p role="status" className="px-4 text-sm">{notice}</p>}
       <form
         onSubmit={sendMessage}
         className="flex items-center gap-2 border-t border-foreground/10 p-3"
@@ -179,16 +210,17 @@ export default function ChatRoom() {
           value={draft}
           onChange={(event) => setDraft(event.target.value)}
           placeholder="Type a message…"
-          maxLength={500}
-          disabled={status !== "connected"}
+          aria-label="Message"
+          maxLength={MAX_MESSAGE_LENGTH}
+          disabled={sending || status !== "connected"}
           className="flex-1 rounded-md border border-foreground/15 bg-transparent px-3 py-2 text-sm outline-none placeholder:text-foreground/40 focus:border-foreground/40 disabled:opacity-50"
         />
         <button
           type="submit"
-          disabled={status !== "connected" || !draft.trim()}
+          disabled={sending || status !== "connected" || !draft.trim()}
           className="rounded-md bg-foreground px-4 py-2 text-sm font-medium text-background disabled:opacity-50"
         >
-          Send
+          {sending ? "Sending…" : "Send"}
         </button>
       </form>
     </div>
